@@ -1,0 +1,223 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Portable Version and Release
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Intelligent Tag Generation: If triggered manually or without a tag, fallback to a safe dev tag using commit SHA
+      - name: Initialize Build Tag
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref_name }}"
+          $sha = "${{ github.sha }}"
+          $shortSha = $sha.Substring(0, 7)
+          
+          if ($ref -like "v*") {
+              $tag = $ref
+          } else {
+              $tag = "v0.0.0-$shortSha"
+          }
+          
+          echo "BUILD_TAG=$tag" >> $env:GITHUB_ENV
+          Write-Output "Using Release Tag: $tag"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Dependencies (including Electron runtime)
+        run: npm ci
+        env:
+          ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
+
+      - name: Run Tests
+        run: npm test
+
+      - name: Pack Portable Version
+        run: npm run pack
+
+      # Use 7-Zip for optimal compression to keep portable package under limits
+      - name: Compress Artifacts (7-Zip, 100MiB size gate)
+        shell: pwsh
+        run: |
+          $tag = $env:BUILD_TAG
+          node build/zip.js dist/ApkStart-win64-portable "ApkStart-$tag-win64-portable.zip" --limit-mb 100
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "ApkStart-$tag-win64-portable.zip" | Select-Object Name, Length
+
+      # Generate incremental update assets (manifest + app code zip)
+      - name: Generate Incremental Update Assets
+        shell: pwsh
+        run: |
+          $tag = $env:BUILD_TAG
+          node build/incremental.js dist/ApkStart-win64-portable $tag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Create GitHub Release and upload lightweight portable version assets
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:BUILD_TAG
+          $zip = "ApkStart-$tag-win64-portable.zip"
+          $ver = $tag.TrimStart('v')
+          $manifest = "ApkStart-v$ver-manifest.json"
+          $appzip = "ApkStart-v$ver-app.zip"
+          
+          $existing = gh release view $tag --json tagName -q .tagName 2>$null
+          $notes = ".github/release-notes-$tag.md"
+          
+          if (-not $existing) {
+            if (Test-Path $notes) {
+              gh release create $tag --title "ApkStart $tag" --notes-file $notes
+            } else {
+              gh release create $tag --title "ApkStart $tag" --generate-notes
+            }
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          } elseif (Test-Path $notes) {
+            gh release edit $tag --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { Write-Error "Failed to update notes for $tag"; exit 1 }
+          }
+          
+          $ok = $false
+          for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+            gh release upload $tag $zip $manifest $appzip --clobber
+            if ($LASTEXITCODE -eq 0) { $ok = $true } else { Start-Sleep -Seconds 15 }
+          }
+          if (-not $ok) { Write-Error "Failed to upload assets: $zip / $manifest / $appzip"; exit 1 }
+          gh release view $tag --json assets --jq '.assets[].name'
+
+      # Optional Gitee Sync (Continues on error if GITEE_TOKEN is missing, won't block GitHub release)
+      - name: Sync Portable Version to Gitee
+        continue-on-error: true
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        shell: pwsh
+        run: |
+          if (-not $env:GITEE_TOKEN) {
+            Write-Warning "GITEE_TOKEN is missing. Skipping Gitee synchronization."
+            exit 0
+          }
+          $tag = $env:BUILD_TAG
+          $notes = ".github/release-notes-$tag.md"
+          $ver = $tag.TrimStart('v')
+          $manifest = "ApkStart-v$ver-manifest.json"
+          $appzip = "ApkStart-v$ver-app.zip"
+          $incArgs = @("--extra", $manifest, "--extra", $appzip)
+          
+          if (Test-Path $notes) {
+            node tools/publish-gitee.js $tag --zip "ApkStart-$tag-win64-portable.zip" --notes $notes @incArgs
+          } else {
+            node tools/publish-gitee.js $tag --zip "ApkStart-$tag-win64-portable.zip" @incArgs
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  full:
+    name: Build Full Version (Embedded Runtime, Offline Ready)
+    runs-on: windows-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize Build Tag
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref_name }}"
+          $sha = "${{ github.sha }}"
+          $shortSha = $sha.Substring(0, 7)
+          if ($ref -like "v*") { $tag = $ref } else { $tag = "v0.0.0-$shortSha" }
+          echo "BUILD_TAG=$tag" >> $env:GITHUB_ENV
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Dependencies
+        run: npm ci
+        env:
+          ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
+
+      - name: Assemble Runtime
+        run: node build/fetch-runtime.js engine
+
+      - name: Prepare Runtime (XZ Compression, CI Acceleration)
+        run: node build/prepare-runtime.js --force
+        env:
+          XZ_PRESET: '6'
+          XZ_TIMEOUT_MS: '3600000'
+
+      - name: Download VC++ Redistributable (Offline Embedded)
+        shell: pwsh
+        run: |
+          $dir = "build\runtime"
+          if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+          $out = "$dir\vc_redist.x64.exe"
+          Write-Output "Downloading VC++ 2015-2022 x64 redistributable..."
+          curl.exe -L -o $out "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+          if (-not (Test-Path $out) -or (Get-Item $out).Length -lt 1MB) { Write-Error "Failed to download vc_redist" }
+          Get-Item $out | Select-Object Name, Length
+
+      - name: Build Full Installer Package
+        run: npx electron-builder --win nsis --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Upload Full Version Installer to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:BUILD_TAG
+          $setup = Get-ChildItem dist/release/*Setup.exe | Select-Object -First 1
+          if (-not $setup) { Write-Error "Setup.exe not found"; exit 1 }
+          Write-Output ("Uploading {0} ({1:N0} MB)" -f $setup.Name, ($setup.Length / 1MB))
+          
+          $ok = $false
+          for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+            gh release upload $tag $setup.FullName --clobber
+            if ($LASTEXITCODE -eq 0) { $ok = $true } else { Start-Sleep -Seconds 20 }
+          }
+          if (-not $ok) { Write-Error "Failed to upload: $($setup.Name)"; exit 1 }
+          gh release view $tag --json assets --jq '.assets[] | "\(.name) \(.size)"'
+
+      - name: Package Runtime Archive
+        shell: pwsh
+        run: |
+          $tag = $env:BUILD_TAG
+          $zip = "ApkStart-runtime-$tag.zip"
+          if (-not (Test-Path "build\runtime\emulator\emulator.exe")) { Write-Error "build\runtime directory is incomplete"; exit 1 }
+          tar.exe -a -cf $zip -C "build\runtime" .
+          if ($LASTEXITCODE -ne 0) { Write-Error "Failed to package runtime"; exit 1 }
+          Get-Item $zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Upload Runtime Archive to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:BUILD_TAG
+          $zip = "ApkStart-runtime-$tag.zip"
+          
+          $ok =-not $false
+          $ok = $false
+          for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+            gh release upload $tag $zip --clobber
+            if ($LASTEXITCODE -eq 0) { $ok = $true } else { Start-Sleep -Seconds 20 }
+          }
+          if (-not $ok) { Write-Error "Failed to upload: $zip"; exit 1 }
+          gh release view $tag --json assets --jq '.assets[] | "\(.name) \(.size)"'
