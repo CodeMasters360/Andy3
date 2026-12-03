@@ -14,9 +14,13 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      # Checkout source directly from the upstream repository
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+        with:
+          repository: 'RoutineMiku/apkstart'
 
-      # Intelligent Tag Generation: If triggered manually or without a tag, fallback to a safe dev tag using commit SHA
+      # Fallback to commit SHA tag if no tag exists
       - name: Initialize Build Tag
         shell: pwsh
         run: |
@@ -36,10 +40,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
-      - name: Install Dependencies (including Electron runtime)
-        run: npm ci
+      # Safe dependency installation (handles missing lockfiles)
+      - name: Install Dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            npm ci
+          } else {
+            npm install
+          }
         env:
           ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
 
@@ -49,7 +59,6 @@ jobs:
       - name: Pack Portable Version
         run: npm run pack
 
-      # Use 7-Zip for optimal compression to keep portable package under limits
       - name: Compress Artifacts (7-Zip, 100MiB size gate)
         shell: pwsh
         run: |
@@ -58,7 +67,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "ApkStart-$tag-win64-portable.zip" | Select-Object Name, Length
 
-      # Generate incremental update assets (manifest + app code zip)
       - name: Generate Incremental Update Assets
         shell: pwsh
         run: |
@@ -66,72 +74,51 @@ jobs:
           node build/incremental.js dist/ApkStart-win64-portable $tag
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Create GitHub Release and upload lightweight portable version assets
+      # Create/Upload to YOUR repository release
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
           $tag = $env:BUILD_TAG
+          $repo = "${{ github.repository }}"
           $zip = "ApkStart-$tag-win64-portable.zip"
           $ver = $tag.TrimStart('v')
           $manifest = "ApkStart-v$ver-manifest.json"
           $appzip = "ApkStart-v$ver-app.zip"
           
-          $existing = gh release view $tag --json tagName -q .tagName 2>$null
+          $existing = gh release view $tag --repo $repo --json tagName -q .tagName 2>$null
           $notes = ".github/release-notes-$tag.md"
           
           if (-not $existing) {
             if (Test-Path $notes) {
-              gh release create $tag --title "ApkStart $tag" --notes-file $notes
+              gh release create $tag --repo $repo --title "ApkStart $tag" --notes-file $notes
             } else {
-              gh release create $tag --title "ApkStart $tag" --generate-notes
+              gh release create $tag --repo $repo --title "ApkStart $tag" --generate-notes
             }
             if ($LASTEXITCODE -ne 0) { exit 1 }
           } elseif (Test-Path $notes) {
-            gh release edit $tag --notes-file $notes
+            gh release edit $tag --repo $repo --notes-file $notes
             if ($LASTEXITCODE -ne 0) { Write-Error "Failed to update notes for $tag"; exit 1 }
           }
           
           $ok = $false
           for ($i = 1; $i -le 3 -and -not $ok; $i++) {
-            gh release upload $tag $zip $manifest $appzip --clobber
+            gh release upload $tag $zip $manifest $appzip --repo $repo --clobber
             if ($LASTEXITCODE -eq 0) { $ok = $true } else { Start-Sleep -Seconds 15 }
           }
           if (-not $ok) { Write-Error "Failed to upload assets: $zip / $manifest / $appzip"; exit 1 }
-          gh release view $tag --json assets --jq '.assets[].name'
-
-      # Optional Gitee Sync (Continues on error if GITEE_TOKEN is missing, won't block GitHub release)
-      - name: Sync Portable Version to Gitee
-        continue-on-error: true
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-        shell: pwsh
-        run: |
-          if (-not $env:GITEE_TOKEN) {
-            Write-Warning "GITEE_TOKEN is missing. Skipping Gitee synchronization."
-            exit 0
-          }
-          $tag = $env:BUILD_TAG
-          $notes = ".github/release-notes-$tag.md"
-          $ver = $tag.TrimStart('v')
-          $manifest = "ApkStart-v$ver-manifest.json"
-          $appzip = "ApkStart-v$ver-app.zip"
-          $incArgs = @("--extra", $manifest, "--extra", $appzip)
-          
-          if (Test-Path $notes) {
-            node tools/publish-gitee.js $tag --zip "ApkStart-$tag-win64-portable.zip" --notes $notes @incArgs
-          } else {
-            node tools/publish-gitee.js $tag --zip "ApkStart-$tag-win64-portable.zip" @incArgs
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release view $tag --repo $repo --json assets --jq '.assets[].name'
 
   full:
     name: Build Full Version (Embedded Runtime, Offline Ready)
     runs-on: windows-latest
     needs: build
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+        with:
+          repository: 'RoutineMiku/apkstart'
 
       - name: Initialize Build Tag
         shell: pwsh
@@ -145,10 +132,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            npm ci
+          } else {
+            npm install
+          }
         env:
           ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
 
@@ -161,7 +153,7 @@ jobs:
           XZ_PRESET: '6'
           XZ_TIMEOUT_MS: '3600000'
 
-      - name: Download VC++ Redistributable (Offline Embedded)
+      - name: Download VC++ Redistributable
         shell: pwsh
         run: |
           $dir = "build\runtime"
@@ -183,17 +175,18 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:BUILD_TAG
+          $repo = "${{ github.repository }}"
           $setup = Get-ChildItem dist/release/*Setup.exe | Select-Object -First 1
           if (-not $setup) { Write-Error "Setup.exe not found"; exit 1 }
           Write-Output ("Uploading {0} ({1:N0} MB)" -f $setup.Name, ($setup.Length / 1MB))
           
           $ok = $false
           for ($i = 1; $i -le 3 -and -not $ok; $i++) {
-            gh release upload $tag $setup.FullName --clobber
+            gh release upload $tag $setup.FullName --repo $repo --clobber
             if ($LASTEXITCODE -eq 0) { $ok = $true } else { Start-Sleep -Seconds 20 }
           }
           if (-not $ok) { Write-Error "Failed to upload: $($setup.Name)"; exit 1 }
-          gh release view $tag --json assets --jq '.assets[] | "\(.name) \(.size)"'
+          gh release view $tag --repo $repo --json assets --jq '.assets[] | "\(.name) \(.size)"'
 
       - name: Package Runtime Archive
         shell: pwsh
@@ -211,13 +204,13 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:BUILD_TAG
+          $repo = "${{ github.repository }}"
           $zip = "ApkStart-runtime-$tag.zip"
           
-          $ok =-not $false
           $ok = $false
           for ($i = 1; $i -le 3 -and -not $ok; $i++) {
-            gh release upload $tag $zip --clobber
+            gh release upload $tag $zip --repo $repo --clobber
             if ($LASTEXITCODE -eq 0) { $ok = $true } else { Start-Sleep -Seconds 20 }
           }
           if (-not $ok) { Write-Error "Failed to upload: $zip"; exit 1 }
-          gh release view $tag --json assets --jq '.assets[] | "\(.name) \(.size)"'
+          gh release view $tag --repo $repo --json assets --jq '.assets[] | "\(.name) \(.size)"'
